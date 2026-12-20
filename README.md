@@ -33,6 +33,8 @@ Mean ± standard deviation across folds.
 
 Subject-wise scores best estimate performance on previously unseen subjects. The figure and confusion matrix use subject-wise predictions.
 
+The reported results are generated with `pipeline.py` (window-wise and subject-wise validation). The notebook `INEL4998_EEG_Pipeline.ipynb` is the Google Colab version.
+
 ---
 
 ## How to Run
@@ -43,7 +45,7 @@ https://ieee-dataport.org/open-access/stew-simultaneous-task-eeg-workload-datase
 
 **3. Install dependencies:**
 ```bash
-py -m pip install scipy scikit-learn matplotlib seaborn
+py -m pip install numpy pandas scipy scikit-learn matplotlib seaborn
 ```
 
 **4. Run:**
@@ -71,6 +73,6 @@ This pipeline directly implements the feature extraction and modeling workflow d
 ---
 
 ## References
-- Hassan, J., Reza, M. S., Ahmed, S. U., Anik, N. H., & Khan, M. O. (2025). EEG workload estimation and classification: a systematic review. Journal of Neural Engineering, 22(5), 051003. https://doi.org/10.1088/1741-2552/ad705e (doi.org in Bing)
+- Hassan, J., Reza, M. S., Ahmed, S. U., Anik, N. H., & Khan, M. O. (2025). EEG workload estimation and classification: a systematic review. Journal of Neural Engineering, 22(5), 051003. https://doi.org/10.1088/1741-2552/ad705e
 
-- Lim, W. L., Sourina, O., & Wang, L. P. (2018). STEW: Simultaneous Task EEG Workload Data Set. IEEE Transactions on Neural Systems and Rehabilitation Engineering, 26(11), 2106–2114. https://doi.org/10.1109/TNSRE.2018.2872924 (doi.org in Bing)
+- Lim, W. L., Sourina, O., & Wang, L. P. (2018). STEW: Simultaneous Task EEG Workload Data Set. IEEE Transactions on Neural Systems and Rehabilitation Engineering, 26(11), 2106–2114. https://doi.org/10.1109/TNSRE.2018.2872924
