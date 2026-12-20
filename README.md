@@ -12,12 +12,26 @@ The pipeline classifies EEG-based mental workload states (REST vs. high cognitiv
 
 ---
 
-## Results (STEW Dataset — 48 subjects, real data)
-| Model | Accuracy | F1 Score | ROC-AUC |
+## Results (STEW Dataset — 48 subjects, 5-fold CV)
+Mean ± standard deviation across folds.
+
+**Window-wise CV** (StratifiedKFold over windows; optimistic because overlapping windows from the same subject can appear in both training and test sets):
+
+| Model | Accuracy | F1 | ROC-AUC |
 |---|---|---|---|
-| SVM (RBF) | 0.922 | 0.922 | 0.977 |
-| Random Forest | 0.863 | 0.865 | 0.939 |
-| Logistic Regression | 0.823 | 0.822 | 0.900 |
+| SVM (RBF) | 0.922 ± 0.005 | 0.922 ± 0.005 | 0.977 ± 0.002 |
+| Random Forest | 0.863 ± 0.006 | 0.865 ± 0.005 | 0.939 ± 0.002 |
+| Logistic Regression | 0.823 ± 0.006 | 0.822 ± 0.006 | 0.900 ± 0.004 |
+
+**Subject-wise CV** (GroupKFold by subject; a more realistic estimate of generalization to new people):
+
+| Model | Accuracy | F1 | ROC-AUC |
+|---|---|---|---|
+| SVM (RBF) | 0.750 ± 0.021 | 0.762 ± 0.018 | 0.830 ± 0.016 |
+| Random Forest | 0.746 ± 0.023 | 0.753 ± 0.024 | 0.819 ± 0.024 |
+| Logistic Regression | 0.721 ± 0.022 | 0.727 ± 0.027 | 0.798 ± 0.022 |
+
+Subject-wise scores best estimate performance on previously unseen subjects. The figure and confusion matrix use subject-wise predictions.
 
 ---
 
@@ -37,7 +51,7 @@ py -m pip install scipy scikit-learn matplotlib seaborn
 py pipeline.py
 ```
 
-Results are saved to a `results/` folder — includes figure, model scores CSV, and feature importance CSV.
+Results are saved to a `results/` folder — includes figure, model scores CSV, feature importance CSV, and `results/cv_comparison.csv`.
 
 ---
 
@@ -46,12 +60,13 @@ Results are saved to a `results/` folder — includes figure, model scores CSV, 
 - Spectral power extraction (theta, alpha, beta bands)
 - Frontal θ / Parietal α ratio (PCLI proxy)
 - Spectral entropy and temporal statistics
-- SVM, Random Forest, Logistic Regression with 5-fold CV
+- SVM, Random Forest, Logistic Regression with window-wise and subject-wise 5-fold CV
+- Cross-validation comparison saved to `results/cv_comparison.csv`
 
 ---
 
 ## Connection to the HLR System
-This pipeline directly implements the feature extraction and modeling workflow described in the research proposal. The frontal theta / parietal alpha ratio validated here will serve as the real-time **Pitcher Cognitive Load Index (PCLI)** input to the HLR model once pitcher EEG data is collected next semester using the GEOID HS500 HRV sensor.
+This pipeline directly implements the feature extraction and modeling workflow described in the research proposal. The frontal theta / parietal alpha ratio validated here will serve as the real-time **Pitcher Cognitive Load Index (PCLI)** input to the HLR model once pitcher EEG data is collected next semester using a chest-strap R-R interval HRV monitor (e.g., Polar H10).
 
 ---
 
