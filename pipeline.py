@@ -25,7 +25,8 @@ from scipy.stats import entropy
 import warnings
 warnings.filterwarnings('ignore')
 
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.base import clone
+from sklearn.model_selection import GroupKFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
 from sklearn.svm import SVC
@@ -42,7 +43,7 @@ import seaborn as sns
 # ─────────────────────────────────────────────
 # CONFIGURATION
 # ─────────────────────────────────────────────
-DATA_DIR = "."          # Folder with extracted STEW files
+DATA_DIR = "STEW Dataset"    # Folder with extracted STEW files
 FS = 128                         # Sampling frequency (Hz) — STEW uses 128 Hz
 N_CHANNELS = 14                  # Emotiv EPOC channels
 CHANNEL_NAMES = ['AF3','F7','F3','FC5','T7','P7','O1',
@@ -345,7 +346,7 @@ def build_feature_matrix(subjects):
     # Replace NaN/Inf with 0
     X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
     
-    print(f"\n[INFO] Total dataset: {X.shape[0]} windows × {X.shape[1]} features")
+    print(f"\n[INFO] Total dataset: {X.shape[0]} windows x {X.shape[1]} features")
     print(f"[INFO] Class balance: {(y==0).sum()} rest ({100*(y==0).mean():.1f}%) | "
           f"{(y==1).sum()} task ({100*(y==1).mean():.1f}%)")
     
@@ -383,33 +384,76 @@ def build_models():
     return models
 
 
-def evaluate_models(X, y, models, cv_folds=5):
-    """
-    Evaluate all models using Stratified K-Fold cross-validation.
-    Reports accuracy, F1-score, and ROC-AUC for each model.
-    """
-    print(f"\n[INFO] Running {cv_folds}-fold Stratified Cross-Validation...\n")
-    cv = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=SEED)
+def evaluate_models(X, y, groups, models, cv_folds=5):
+    """Compare window-wise and subject-wise cross-validation."""
+    cv_splits = {
+        'window_wise': list(
+            StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=SEED)
+            .split(X, y)
+        ),
+        'subject_wise': list(
+            GroupKFold(n_splits=cv_folds).split(X, y, groups)
+        )
+    }
     results = {}
-    
+    comparison_rows = []
+    metric_functions = {
+        'accuracy': accuracy_score,
+        'f1_score': f1_score,
+        'roc_auc': roc_auc_score
+    }
+
+    print(f"\n[INFO] Running {cv_folds}-fold window-wise and subject-wise CV...\n")
     for name, model in models.items():
         print(f"  Training: {name}...")
-        y_pred = cross_val_predict(model, X, y, cv=cv, method='predict')
-        y_proba = cross_val_predict(model, X, y, cv=cv, method='predict_proba')[:, 1]
-        
-        acc = accuracy_score(y, y_pred)
-        f1  = f1_score(y, y_pred)
-        auc = roc_auc_score(y, y_proba)
-        
+        subject_predictions = np.empty_like(y)
+        subject_probabilities = np.empty(len(y), dtype=float)
+
+        for cv_name, splits in cv_splits.items():
+            fold_scores = {metric: [] for metric in metric_functions}
+            for train_idx, test_idx in splits:
+                fold_model = clone(model)
+                fold_model.fit(X[train_idx], y[train_idx])
+                y_pred = fold_model.predict(X[test_idx])
+                y_proba = fold_model.predict_proba(X[test_idx])[:, 1]
+
+                if cv_name == 'subject_wise':
+                    subject_predictions[test_idx] = y_pred
+                    subject_probabilities[test_idx] = y_proba
+
+                for metric, score_function in metric_functions.items():
+                    if metric == 'roc_auc':
+                        score = score_function(y[test_idx], y_proba)
+                    else:
+                        score = score_function(y[test_idx], y_pred)
+                    fold_scores[metric].append(score)
+
+            for metric, scores in fold_scores.items():
+                comparison_rows.append({
+                    'Model': name,
+                    'CV': cv_name,
+                    'Metric': metric,
+                    'Mean': np.mean(scores),
+                    'Std': np.std(scores)
+                })
+                print(
+                    f"    {cv_name} {metric}: "
+                    f"{np.mean(scores):.3f} +/- {np.std(scores):.3f}"
+                )
+
         results[name] = {
-            'accuracy': acc,
-            'f1_score': f1,
-            'roc_auc':  auc,
-            'y_pred':   y_pred,
-            'y_proba':  y_proba
+            'accuracy': accuracy_score(y, subject_predictions),
+            'f1_score': f1_score(y, subject_predictions),
+            'roc_auc': roc_auc_score(y, subject_probabilities),
+            'y_pred': subject_predictions,
+            'y_proba': subject_probabilities
         }
-        print(f"    Accuracy: {acc:.3f} | F1: {f1:.3f} | ROC-AUC: {auc:.3f}")
-    
+
+    comparison = pd.DataFrame(
+        comparison_rows, columns=['Model', 'CV', 'Metric', 'Mean', 'Std']
+    )
+    comparison.to_csv(os.path.join(OUTPUT_DIR, 'cv_comparison.csv'), index=False)
+    print(f"\n[INFO] CV comparison saved -> {OUTPUT_DIR}/cv_comparison.csv")
     return results
 
 
@@ -556,17 +600,17 @@ def plot_all_results(results, importance_df, subjects, X, y):
     plt.savefig(os.path.join(OUTPUT_DIR, 'results_figure.png'),
                 dpi=150, bbox_inches='tight', facecolor='white')
     plt.close()
-    print(f"\n[INFO] Figure saved → {OUTPUT_DIR}/results_figure.png")
+    print(f"\n[INFO] Figure saved -> {OUTPUT_DIR}/results_figure.png")
 
 
 # ═══════════════════════════════════════════════════════
 # SECTION 6: RESULTS SUMMARY
 # ═══════════════════════════════════════════════════════
 
-def print_summary(results, importance_df):
+def print_summary(results, importance_df, save_files=True):
     """Print a clean summary table of results."""
     print("\n" + "="*65)
-    print("  RESULTS SUMMARY — EEG Mental Workload Classification")
+    print("  RESULTS SUMMARY - EEG Mental Workload Classification")
     print("="*65)
     print(f"\n{'Model':<22} {'Accuracy':>10} {'F1 Score':>10} {'ROC-AUC':>10}")
     print("-"*55)
@@ -574,31 +618,31 @@ def print_summary(results, importance_df):
     best_model = max(results, key=lambda k: results[k]['roc_auc'])
     
     for name, res in results.items():
-        marker = " ← best" if name == best_model else ""
+        marker = " <- best" if name == best_model else ""
         print(f"{name:<22} {res['accuracy']:>10.3f} {res['f1_score']:>10.3f} {res['roc_auc']:>10.3f}{marker}")
     
-    print("\n" + "─"*55)
+    print("\n" + "-"*55)
     print("Top 5 most informative features (Random Forest):")
     for i, row in importance_df.head(5).iterrows():
         print(f"  {i+1}. {row['feature']:<40} {row['importance']:.4f}")
     
     print("\nConnection to HLR (High-Leverage Readiness) System:")
-    print("  • Frontal theta/parietal alpha ratio = proxy for PCLI")
-    print("  • High beta power = elevated cognitive arousal (task demand)")
-    print("  • Alpha suppression = active cognitive processing")
-    print("  • These features will be extracted from pitcher EEG during")
+    print("  - Frontal theta/parietal alpha ratio = proxy for PCLI")
+    print("  - High beta power = elevated cognitive arousal (task demand)")
+    print("  - Alpha suppression = active cognitive processing")
+    print("  - These features will be extracted from pitcher EEG during")
     print("    bullpen sessions (Phase 2, next semester)")
     print("="*65)
     
-    # Save results to CSV
-    summary = []
-    for name, res in results.items():
-        summary.append({'Model': name, 'Accuracy': res['accuracy'],
-                        'F1_Score': res['f1_score'], 'ROC_AUC': res['roc_auc']})
-    pd.DataFrame(summary).to_csv(os.path.join(OUTPUT_DIR, 'model_results.csv'), index=False)
-    importance_df.to_csv(os.path.join(OUTPUT_DIR, 'feature_importance.csv'), index=False)
-    print(f"\n[INFO] Results saved → {OUTPUT_DIR}/model_results.csv")
-    print(f"[INFO] Feature importance → {OUTPUT_DIR}/feature_importance.csv")
+    if save_files:
+        summary = []
+        for name, res in results.items():
+            summary.append({'Model': name, 'Accuracy': res['accuracy'],
+                            'F1_Score': res['f1_score'], 'ROC_AUC': res['roc_auc']})
+        pd.DataFrame(summary).to_csv(os.path.join(OUTPUT_DIR, 'model_results.csv'), index=False)
+        importance_df.to_csv(os.path.join(OUTPUT_DIR, 'feature_importance.csv'), index=False)
+        print(f"\n[INFO] Results saved -> {OUTPUT_DIR}/model_results.csv")
+        print(f"[INFO] Feature importance -> {OUTPUT_DIR}/feature_importance.csv")
 
 
 # ═══════════════════════════════════════════════════════
@@ -606,10 +650,10 @@ def print_summary(results, importance_df):
 # ═══════════════════════════════════════════════════════
 
 def main():
-    print("╔══════════════════════════════════════════════════════════╗")
-    print("║  EEG Mental Workload ML Pipeline — INEL 4998 / AIIG Lab  ║")
-    print("║  UPRM | Advisor: Prof. Vidya Manian                      ║")
-    print("╚══════════════════════════════════════════════════════════╝\n")
+    print("=" * 58)
+    print("  EEG Mental Workload ML Pipeline - INEL 4998 / AIIG Lab")
+    print("  UPRM | Advisor: Prof. Vidya Manian")
+    print("=" * 58 + "\n")
     
     # Step 1: Load data
     subjects = load_stew_dataset(DATA_DIR)
@@ -619,7 +663,7 @@ def main():
     
     # Step 3: Evaluate models
     models = build_models()
-    results = evaluate_models(X, y, models)
+    results = evaluate_models(X, y, groups, models)
     
     # Step 4: Feature importance
     print("\n[INFO] Computing feature importance...")
@@ -630,9 +674,9 @@ def main():
     plot_all_results(results, importance_df, subjects, X, y)
     
     # Step 6: Summary
-    print_summary(results, importance_df)
+    print_summary(results, importance_df, save_files=False)
     
-    print("\n✓ Pipeline complete. Check the 'results/' folder for outputs.")
+    print("\nPipeline complete. Check the 'results/' folder for outputs.")
     return results, importance_df
 
 
@@ -665,7 +709,8 @@ from scipy.stats import entropy
 import warnings
 warnings.filterwarnings('ignore')
 
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.base import clone
+from sklearn.model_selection import GroupKFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
 from sklearn.svm import SVC
@@ -682,7 +727,7 @@ import seaborn as sns
 # ─────────────────────────────────────────────
 # CONFIGURATION
 # ─────────────────────────────────────────────
-DATA_DIR = "."          # Folder with extracted STEW files
+DATA_DIR = "STEW Dataset"    # Folder with extracted STEW files
 FS = 128                         # Sampling frequency (Hz) — STEW uses 128 Hz
 N_CHANNELS = 14                  # Emotiv EPOC channels
 CHANNEL_NAMES = ['AF3','F7','F3','FC5','T7','P7','O1',
@@ -985,7 +1030,7 @@ def build_feature_matrix(subjects):
     # Replace NaN/Inf with 0
     X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
     
-    print(f"\n[INFO] Total dataset: {X.shape[0]} windows × {X.shape[1]} features")
+    print(f"\n[INFO] Total dataset: {X.shape[0]} windows x {X.shape[1]} features")
     print(f"[INFO] Class balance: {(y==0).sum()} rest ({100*(y==0).mean():.1f}%) | "
           f"{(y==1).sum()} task ({100*(y==1).mean():.1f}%)")
     
@@ -1023,33 +1068,76 @@ def build_models():
     return models
 
 
-def evaluate_models(X, y, models, cv_folds=5):
-    """
-    Evaluate all models using Stratified K-Fold cross-validation.
-    Reports accuracy, F1-score, and ROC-AUC for each model.
-    """
-    print(f"\n[INFO] Running {cv_folds}-fold Stratified Cross-Validation...\n")
-    cv = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=SEED)
+def evaluate_models(X, y, groups, models, cv_folds=5):
+    """Compare window-wise and subject-wise cross-validation."""
+    cv_splits = {
+        'window_wise': list(
+            StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=SEED)
+            .split(X, y)
+        ),
+        'subject_wise': list(
+            GroupKFold(n_splits=cv_folds).split(X, y, groups)
+        )
+    }
     results = {}
-    
+    comparison_rows = []
+    metric_functions = {
+        'accuracy': accuracy_score,
+        'f1_score': f1_score,
+        'roc_auc': roc_auc_score
+    }
+
+    print(f"\n[INFO] Running {cv_folds}-fold window-wise and subject-wise CV...\n")
     for name, model in models.items():
         print(f"  Training: {name}...")
-        y_pred = cross_val_predict(model, X, y, cv=cv, method='predict')
-        y_proba = cross_val_predict(model, X, y, cv=cv, method='predict_proba')[:, 1]
-        
-        acc = accuracy_score(y, y_pred)
-        f1  = f1_score(y, y_pred)
-        auc = roc_auc_score(y, y_proba)
-        
+        subject_predictions = np.empty_like(y)
+        subject_probabilities = np.empty(len(y), dtype=float)
+
+        for cv_name, splits in cv_splits.items():
+            fold_scores = {metric: [] for metric in metric_functions}
+            for train_idx, test_idx in splits:
+                fold_model = clone(model)
+                fold_model.fit(X[train_idx], y[train_idx])
+                y_pred = fold_model.predict(X[test_idx])
+                y_proba = fold_model.predict_proba(X[test_idx])[:, 1]
+
+                if cv_name == 'subject_wise':
+                    subject_predictions[test_idx] = y_pred
+                    subject_probabilities[test_idx] = y_proba
+
+                for metric, score_function in metric_functions.items():
+                    if metric == 'roc_auc':
+                        score = score_function(y[test_idx], y_proba)
+                    else:
+                        score = score_function(y[test_idx], y_pred)
+                    fold_scores[metric].append(score)
+
+            for metric, scores in fold_scores.items():
+                comparison_rows.append({
+                    'Model': name,
+                    'CV': cv_name,
+                    'Metric': metric,
+                    'Mean': np.mean(scores),
+                    'Std': np.std(scores)
+                })
+                print(
+                    f"    {cv_name} {metric}: "
+                    f"{np.mean(scores):.3f} +/- {np.std(scores):.3f}"
+                )
+
         results[name] = {
-            'accuracy': acc,
-            'f1_score': f1,
-            'roc_auc':  auc,
-            'y_pred':   y_pred,
-            'y_proba':  y_proba
+            'accuracy': accuracy_score(y, subject_predictions),
+            'f1_score': f1_score(y, subject_predictions),
+            'roc_auc': roc_auc_score(y, subject_probabilities),
+            'y_pred': subject_predictions,
+            'y_proba': subject_probabilities
         }
-        print(f"    Accuracy: {acc:.3f} | F1: {f1:.3f} | ROC-AUC: {auc:.3f}")
-    
+
+    comparison = pd.DataFrame(
+        comparison_rows, columns=['Model', 'CV', 'Metric', 'Mean', 'Std']
+    )
+    comparison.to_csv(os.path.join(OUTPUT_DIR, 'cv_comparison.csv'), index=False)
+    print(f"\n[INFO] CV comparison saved -> {OUTPUT_DIR}/cv_comparison.csv")
     return results
 
 
@@ -1196,17 +1284,17 @@ def plot_all_results(results, importance_df, subjects, X, y):
     plt.savefig(os.path.join(OUTPUT_DIR, 'results_figure.png'),
                 dpi=150, bbox_inches='tight', facecolor='white')
     plt.close()
-    print(f"\n[INFO] Figure saved → {OUTPUT_DIR}/results_figure.png")
+    print(f"\n[INFO] Figure saved -> {OUTPUT_DIR}/results_figure.png")
 
 
 # ═══════════════════════════════════════════════════════
 # SECTION 6: RESULTS SUMMARY
 # ═══════════════════════════════════════════════════════
 
-def print_summary(results, importance_df):
+def print_summary(results, importance_df, save_files=True):
     """Print a clean summary table of results."""
     print("\n" + "="*65)
-    print("  RESULTS SUMMARY — EEG Mental Workload Classification")
+    print("  RESULTS SUMMARY - EEG Mental Workload Classification")
     print("="*65)
     print(f"\n{'Model':<22} {'Accuracy':>10} {'F1 Score':>10} {'ROC-AUC':>10}")
     print("-"*55)
@@ -1214,31 +1302,31 @@ def print_summary(results, importance_df):
     best_model = max(results, key=lambda k: results[k]['roc_auc'])
     
     for name, res in results.items():
-        marker = " ← best" if name == best_model else ""
+        marker = " <- best" if name == best_model else ""
         print(f"{name:<22} {res['accuracy']:>10.3f} {res['f1_score']:>10.3f} {res['roc_auc']:>10.3f}{marker}")
     
-    print("\n" + "─"*55)
+    print("\n" + "-"*55)
     print("Top 5 most informative features (Random Forest):")
     for i, row in importance_df.head(5).iterrows():
         print(f"  {i+1}. {row['feature']:<40} {row['importance']:.4f}")
     
     print("\nConnection to HLR (High-Leverage Readiness) System:")
-    print("  • Frontal theta/parietal alpha ratio = proxy for PCLI")
-    print("  • High beta power = elevated cognitive arousal (task demand)")
-    print("  • Alpha suppression = active cognitive processing")
-    print("  • These features will be extracted from pitcher EEG during")
+    print("  - Frontal theta/parietal alpha ratio = proxy for PCLI")
+    print("  - High beta power = elevated cognitive arousal (task demand)")
+    print("  - Alpha suppression = active cognitive processing")
+    print("  - These features will be extracted from pitcher EEG during")
     print("    bullpen sessions (Phase 2, next semester)")
     print("="*65)
     
-    # Save results to CSV
-    summary = []
-    for name, res in results.items():
-        summary.append({'Model': name, 'Accuracy': res['accuracy'],
-                        'F1_Score': res['f1_score'], 'ROC_AUC': res['roc_auc']})
-    pd.DataFrame(summary).to_csv(os.path.join(OUTPUT_DIR, 'model_results.csv'), index=False)
-    importance_df.to_csv(os.path.join(OUTPUT_DIR, 'feature_importance.csv'), index=False)
-    print(f"\n[INFO] Results saved → {OUTPUT_DIR}/model_results.csv")
-    print(f"[INFO] Feature importance → {OUTPUT_DIR}/feature_importance.csv")
+    if save_files:
+        summary = []
+        for name, res in results.items():
+            summary.append({'Model': name, 'Accuracy': res['accuracy'],
+                            'F1_Score': res['f1_score'], 'ROC_AUC': res['roc_auc']})
+        pd.DataFrame(summary).to_csv(os.path.join(OUTPUT_DIR, 'model_results.csv'), index=False)
+        importance_df.to_csv(os.path.join(OUTPUT_DIR, 'feature_importance.csv'), index=False)
+        print(f"\n[INFO] Results saved -> {OUTPUT_DIR}/model_results.csv")
+        print(f"[INFO] Feature importance -> {OUTPUT_DIR}/feature_importance.csv")
 
 
 # ═══════════════════════════════════════════════════════
@@ -1246,10 +1334,10 @@ def print_summary(results, importance_df):
 # ═══════════════════════════════════════════════════════
 
 def main():
-    print("╔══════════════════════════════════════════════════════════╗")
-    print("║  EEG Mental Workload ML Pipeline — INEL 4998 / AIIG Lab  ║")
-    print("║  UPRM | Advisor: Prof. Vidya Manian                      ║")
-    print("╚══════════════════════════════════════════════════════════╝\n")
+    print("=" * 58)
+    print("  EEG Mental Workload ML Pipeline - INEL 4998 / AIIG Lab")
+    print("  UPRM | Advisor: Prof. Vidya Manian")
+    print("=" * 58 + "\n")
     
     # Step 1: Load data
     subjects = load_stew_dataset(DATA_DIR)
@@ -1259,7 +1347,7 @@ def main():
     
     # Step 3: Evaluate models
     models = build_models()
-    results = evaluate_models(X, y, models)
+    results = evaluate_models(X, y, groups, models)
     
     # Step 4: Feature importance
     print("\n[INFO] Computing feature importance...")
@@ -1270,9 +1358,9 @@ def main():
     plot_all_results(results, importance_df, subjects, X, y)
     
     # Step 6: Summary
-    print_summary(results, importance_df)
+    print_summary(results, importance_df, save_files=False)
     
-    print("\n✓ Pipeline complete. Check the 'results/' folder for outputs.")
+    print("\nPipeline complete. Check the 'results/' folder for outputs.")
     return results, importance_df
 
 
